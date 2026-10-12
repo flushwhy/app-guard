@@ -1,0 +1,5 @@
+/_build/
+/tray/target/
+/dist/
+/test/tmp/
+*.exe
