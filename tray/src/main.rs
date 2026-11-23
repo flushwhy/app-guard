@@ -18,6 +18,10 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
+// ---------------------------------------------------------------------------
+// Events and state
+// ---------------------------------------------------------------------------
+
 #[derive(Debug)]
 pub enum UserEvent {
     Menu(MenuEvent),
@@ -56,87 +60,114 @@ struct App {
     proxy: EventLoopProxy<UserEvent>,
 }
 
+// ---------------------------------------------------------------------------
+// Tray icon and menus
+// ---------------------------------------------------------------------------
+
 fn make_icon() -> Icon {
-    // 32x32 RGBA shield-ish mark generated in memory: no asset file to ship.
-    let n = 32usize;
-    let mut rgba = vec![0u8; n * n * 4];
-    for y in 0..n {
-        for x in 0..n {
-            let inside = (x > 4 && x < 28 && y > 5 && y < 23)
-                || (x >= 10 && x <= 22 && y >= 23 && y < 28);
-            let border = inside
-                && (x <= 6 || x >= 26 || y <= 7 || y >= 21 || (y >= 23 && (x <= 11 || x >= 21)));
-            let i = (y * n + x) * 4;
-            let (r, g, b, a) = if border {
-                (24, 96, 196, 255)
-            } else if inside {
-                (48, 160, 220, 255)
+    // A 32x32 RGBA shield drawn in memory, so no image file needs to be shipped.
+    let size = 32usize;
+    let mut pixels = vec![0u8; size * size * 4];
+
+    for row in 0..size {
+        for column in 0..size {
+            let inside_shield = (column > 4 && column < 28 && row > 5 && row < 23)
+                || (column >= 10 && column <= 22 && row >= 23 && row < 28);
+
+            let on_border = inside_shield
+                && (column <= 6
+                    || column >= 26
+                    || row <= 7
+                    || row >= 21
+                    || (row >= 23 && (column <= 11 || column >= 21)));
+
+            let color = if on_border {
+                [24, 96, 196, 255]
+            } else if inside_shield {
+                [48, 160, 220, 255]
             } else {
-                (0, 0, 0, 0)
+                [0, 0, 0, 0]
             };
-            rgba[i..i + 4].copy_from_slice(&[r, g, b, a]);
+
+            let start = (row * size + column) * 4;
+            pixels[start..start + 4].copy_from_slice(&color);
         }
     }
-    Icon::from_rgba(rgba, n as u32, n as u32).expect("valid icon")
+
+    Icon::from_rgba(pixels, size as u32, size as u32).expect("valid icon")
 }
 
 fn build_menu(cfg: &Config, processes: &[ProcessInfo]) -> (Menu, MenuHandles) {
     let menu = Menu::new();
-    let status = MenuItem::with_id(MenuId::new("status"), "AppGuard: 0 watching", false, None);
+
+    let status = MenuItem::with_id(
+        MenuId::new("status"),
+        "AppGuard: 0 apps watched",
+        false,
+        None,
+    );
     menu.append(&status).unwrap();
     menu.append(&PredefinedMenuItem::separator()).unwrap();
 
-    let add = Submenu::with_id(MenuId::new("add"), "Add running app...", true);
+    let add = Submenu::with_id(MenuId::new("add"), "Add a running app...", true);
     let mut entries = Vec::new();
-    for p in processes.iter().take(40) {
-        let id = format!("add:{}", p.pid);
-        let label = format!("{}  (pid {}) — {} MB", p.name, p.pid, p.mb);
+
+    for process in processes.iter().take(40) {
+        let id = format!("add:{}", process.pid);
+        let label = format!(
+            "{}  (pid {}) — {} MB",
+            process.name, process.pid, process.mb
+        );
         let item = MenuItem::with_id(MenuId::new(&id), label, true, None);
         add.append(&item).unwrap();
-        entries.push((id, p.clone()));
+        entries.push((id, process.clone()));
     }
     menu.append(&add).unwrap();
     menu.append(&PredefinedMenuItem::separator()).unwrap();
 
     let mut apps = HashMap::new();
-    for (i, watched) in cfg.apps.iter().enumerate() {
+
+    for (index, watched) in cfg.apps.iter().enumerate() {
         let key = config::watch_key(watched);
         let title = match watched.pid {
             Some(pid) if pid > 0 => format!("{}  ({pid})", watched.name),
             _ => watched.name.clone(),
         };
-        let sub = Submenu::with_id(MenuId::new(format!("watch:{i}")), title, true);
+
+        let submenu = Submenu::with_id(MenuId::new(format!("watch:{index}")), title, true);
+
         let app_status = MenuItem::with_id(
-            MenuId::new(format!("watch:{i}:status")),
+            MenuId::new(format!("watch:{index}:status")),
             "Stopped",
             false,
             None,
         );
         let toggle = MenuItem::with_id(
-            MenuId::new(format!("watch:{i}:toggle")),
+            MenuId::new(format!("watch:{index}:toggle")),
             "Start watching",
             true,
             None,
         );
         let auto_restart = CheckMenuItem::with_id(
-            MenuId::new(format!("watch:{i}:restart")),
+            MenuId::new(format!("watch:{index}:restart")),
             "Auto-restart (restarts before trim)",
             true,
             watched.auto_restart,
             None,
         );
         let remove = MenuItem::with_id(
-            MenuId::new(format!("watch:{i}:remove")),
+            MenuId::new(format!("watch:{index}:remove")),
             "Remove",
             true,
             None,
         );
-        sub.append(&app_status).unwrap();
-        sub.append(&toggle).unwrap();
-        sub.append(&auto_restart).unwrap();
-        sub.append(&PredefinedMenuItem::separator()).unwrap();
-        sub.append(&remove).unwrap();
-        menu.append(&sub).unwrap();
+
+        submenu.append(&app_status).unwrap();
+        submenu.append(&toggle).unwrap();
+        submenu.append(&auto_restart).unwrap();
+        submenu.append(&PredefinedMenuItem::separator()).unwrap();
+        submenu.append(&remove).unwrap();
+        menu.append(&submenu).unwrap();
         apps.insert(
             key,
             AppMenu {
@@ -162,36 +193,47 @@ fn build_menu(cfg: &Config, processes: &[ProcessInfo]) -> (Menu, MenuHandles) {
     let quit = MenuItem::with_id(MenuId::new("quit"), "Quit", true, None);
     menu.append(&quit).unwrap();
 
-    (menu, MenuHandles { status, login, entries, apps })
+    let handles = MenuHandles {
+        status,
+        login,
+        entries,
+        apps,
+    };
+    (menu, handles)
 }
 
 fn refresh(app: &mut App) {
-    let n = app.children.len();
-    app.handles
-        .status
-        .set_text(&format!("AppGuard: {n} watching"));
+    let watched_count = app.children.len();
+    app.handles.status.set_text(&format!(
+        "AppGuard: {watched_count} apps watched"
+    ));
     app.handles.login.set_checked(app.cfg.start_at_login);
 
-    for (i, watched) in app.cfg.apps.iter().enumerate() {
+    for watched in app.cfg.apps.iter() {
         let key = config::watch_key(watched);
-        let Some(handles) = app.handles.apps.get(&key) else { continue };
+        let Some(handles) = app.handles.apps.get(&key) else {
+            continue;
+        };
+
         let state = app.children.get(&key);
-        let text = match state.and_then(|s| s.last_mb) {
-            Some(mb) => format!("Watching — {mb} MB"),
-            None if state.is_some() => "Watching...".to_string(),
+        let status_text = match state.and_then(|item| item.last_mb) {
+            Some(megabytes) => format!("Watching, {megabytes} MB used"),
+            None if state.is_some() => "Watching, waiting for memory data".to_string(),
             _ => "Stopped".to_string(),
         };
-        handles.status.set_text(&text);
-        handles
-            .toggle
-            .set_text(if state.is_some() { "Stop watching" } else { "Start watching" });
+
+        handles.status.set_text(&status_text);
+        handles.toggle.set_text(if state.is_some() {
+            "Stop watching"
+        } else {
+            "Start watching"
+        });
         handles.auto_restart.set_checked(watched.auto_restart);
-        let _ = i;
     }
 
     #[cfg(target_os = "macos")]
     app.tray
-        .set_title((n > 0).then(|| format!("AG:{n}")));
+        .set_title((watched_count > 0).then(|| format!("AG:{watched_count}")));
 }
 
 fn rebuild_menu(app: &mut App) {
@@ -203,23 +245,29 @@ fn rebuild_menu(app: &mut App) {
     refresh(app);
 }
 
+// ---------------------------------------------------------------------------
+// Notifications and app helpers
+// ---------------------------------------------------------------------------
+
 fn notify(kind: &str, message: &str) {
     let title = match kind {
-        "start" => "AppGuard attached",
+        "start" => "AppGuard is now watching",
         "warn" => "Memory warning",
-        "trim" => "Working set trimmed",
+        "trim" => "Memory trimmed",
         "restart" => "App restarted",
-        "respawn" => "Respawning app",
+        "respawn" => "App is starting again",
         "giveup" => "App keeps crashing",
-        "stop" => "AppGuard stopped",
-        "detach" => "App still running",
+        "stop" => "AppGuard has stopped",
+        "detach" => "App is still running",
         "exit" => "App exited",
         _ => "AppGuard",
     };
-    let mut n = notify_rust::Notification::new();
-    n.appname("AppGuard").summary(title).body(message);
-    if let Err(e) = n.show() {
-        eprintln!("notification failed: {e}");
+
+    let mut notification = notify_rust::Notification::new();
+    notification.appname("AppGuard").summary(title).body(message);
+
+    if let Err(error) = notification.show() {
+        eprintln!("notification failed: {error}");
     }
 }
 
@@ -227,8 +275,8 @@ fn watched_name(app: &App, key: &str) -> String {
     app.cfg
         .apps
         .iter()
-        .find(|w| config::watch_key(w) == key)
-        .map(|w| w.name.clone())
+        .find(|watched| config::watch_key(watched) == key)
+        .map(|watched| watched.name.clone())
         .unwrap_or_else(|| key.to_string())
 }
 
@@ -240,7 +288,7 @@ fn start_watch(app: &mut App, key: &str) {
         .cfg
         .apps
         .iter()
-        .find(|w| config::watch_key(w) == key)
+        .find(|item| config::watch_key(item) == key)
         .cloned()
     else {
         return;
@@ -257,13 +305,20 @@ fn start_watch(app: &mut App, key: &str) {
             );
             refresh(app);
         }
-        Err(e) => {
-            eprintln!("engine start failed for {}: {e}", watched.name);
-            notify("error", &format!("Could not start app_guard for {}: {e}", watched.name))
+        Err(error) => {
+            eprintln!("watcher start failed for {}: {error}", watched.name);
+            notify(
+                "error",
+                &format!(
+                    "Could not start the watcher for {}: {}",
+                    watched.name, error
+                ),
+            );
         }
     }
 }
 
+/// Ask the engine to stop. The watcher is force-closed two seconds later.
 fn request_stop(app: &mut App, key: &str) {
     if let Some(state) = app.children.get_mut(key) {
         engine::stop(key);
@@ -271,45 +326,56 @@ fn request_stop(app: &mut App, key: &str) {
     }
 }
 
+/// Ask every engine to stop, then close any watcher that is still running.
 fn stop_all(app: &mut App) {
     for key in app.children.keys() {
         engine::stop(key);
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        let done = app
+        let all_stopped = app
             .children
             .values_mut()
-            .all(|s| s.child.try_wait().ok().flatten().is_some());
-        if done {
+            .all(|state| state.child.try_wait().ok().flatten().is_some());
+        if all_stopped {
             break;
         }
         thread::sleep(Duration::from_millis(100));
     }
+
     for (_, mut state) in app.children.drain() {
         let _ = state.child.kill();
         let _ = state.child.wait();
     }
 }
 
-fn handle_menu(app: &mut App, id: &str) {
-    if let Some(info) = app
+// ---------------------------------------------------------------------------
+// Menu actions
+// ---------------------------------------------------------------------------
+
+fn handle_menu(app: &mut App, menu_id: &str) {
+    if let Some(process_info) = app
         .handles
         .entries
         .iter()
-        .find(|(entry_id, _)| entry_id == id)
+        .find(|(entry_id, _)| entry_id == menu_id)
         .map(|(_, info)| info.clone())
     {
         let watched = WatchedApp {
-            name: info.name,
-            pid: Some(info.pid),
-            command: info.command,
+            name: process_info.name,
+            pid: Some(process_info.pid),
+            command: process_info.command,
             auto_restart: false,
             baseline_mb: None,
             enabled: true,
         };
         let key = config::watch_key(&watched);
-        if !app.cfg.apps.iter().any(|w| config::watch_key(w) == key) {
+        if !app
+            .cfg
+            .apps
+            .iter()
+            .any(|item| config::watch_key(item) == key)
+        {
             app.cfg.apps.push(watched);
             config::save(&app.cfg);
             rebuild_menu(app);
@@ -318,8 +384,11 @@ fn handle_menu(app: &mut App, id: &str) {
         return;
     }
 
-    let Some((index, action)) = id.strip_prefix("watch:").and_then(|s| s.split_once(':')) else {
-        match id {
+    let Some((index, action)) = menu_id
+        .strip_prefix("watch:")
+        .and_then(|rest| rest.split_once(':'))
+    else {
+        match menu_id {
             "edit" => {
                 config::save(&app.cfg);
                 config::open_in_editor(&config::path());
@@ -361,7 +430,9 @@ fn handle_menu(app: &mut App, id: &str) {
 }
 
 fn watched_auto_restart(app: &mut App, index: usize, key: &str) {
-    let Some(watched) = app.cfg.apps.get_mut(index) else { return };
+    let Some(watched) = app.cfg.apps.get_mut(index) else {
+        return;
+    };
     watched.auto_restart = !watched.auto_restart;
     let enabled = watched.auto_restart;
     let name = watched.name.clone();
@@ -374,13 +445,12 @@ fn watched_auto_restart(app: &mut App, index: usize, key: &str) {
         let _ = state.child.wait();
         start_watch(app, key);
     }
+    let setting = if enabled { "enabled" } else { "disabled" };
+    let next_action = if enabled { "restart" } else { "trim" };
     notify(
         "info",
         &format!(
-            "Auto-restart {} for {}; the next adaptive action will {} instead of trim",
-            if enabled { "enabled" } else { "disabled" },
-            name,
-            if enabled { "restart" } else { "trim" }
+            "Auto-restart {setting} for {name}. The next action will {next_action}."
         ),
     );
 }
@@ -395,7 +465,7 @@ fn handle_engine_event(app: &mut App, key: &str, event: EngineEvent) {
                 refresh(app);
             }
             "baseline" => {
-                if let Some(mb) = message
+                if let Some(megabytes) = message
                     .split_whitespace()
                     .find_map(|word| word.trim_end_matches("MB").parse::<u32>().ok())
                 {
@@ -403,9 +473,9 @@ fn handle_engine_event(app: &mut App, key: &str, event: EngineEvent) {
                         .cfg
                         .apps
                         .iter_mut()
-                        .find(|w| config::watch_key(w) == key)
+                        .find(|item| config::watch_key(item) == key)
                     {
-                        watched.baseline_mb = Some(mb);
+                        watched.baseline_mb = Some(megabytes);
                         config::save(&app.cfg);
                     }
                 }
@@ -446,7 +516,13 @@ impl ApplicationHandler<UserEvent> for TrayApp {
             menu: Menu::new(),
             handles: MenuHandles {
                 status: MenuItem::with_id(MenuId::new("status"), "AppGuard", false, None),
-                login: CheckMenuItem::with_id(MenuId::new("login"), "Start at login", true, false, None),
+                login: CheckMenuItem::with_id(
+                    MenuId::new("login"),
+                    "Start at login",
+                    true,
+                    false,
+                    None,
+                ),
                 entries: Vec::new(),
                 apps: HashMap::new(),
             },
@@ -477,12 +553,12 @@ impl ApplicationHandler<UserEvent> for TrayApp {
     fn user_event(&mut self, elwt: &ActiveEventLoop, event: UserEvent) {
         let Some(app) = self.app.as_mut() else { return };
         match event {
-            UserEvent::Menu(e) => {
-                if e.id == "quit" {
+            UserEvent::Menu(menu_event) => {
+                if menu_event.id == "quit" {
                     stop_all(app);
                     elwt.exit();
                 } else {
-                    handle_menu(app, e.id.0.as_str());
+                    handle_menu(app, menu_event.id.0.as_str());
                 }
             }
             UserEvent::Engine { key, event } => handle_engine_event(app, &key, event),
@@ -498,7 +574,11 @@ impl ApplicationHandler<UserEvent> for TrayApp {
 
     fn about_to_wait(&mut self, elwt: &ActiveEventLoop) {
         let Some(app) = self.app.as_mut() else { return };
-        let next = app.children.values().filter_map(|s| s.stopping).min();
+        let next = app
+            .children
+            .values()
+            .filter_map(|state| state.stopping)
+            .min();
         elwt.set_control_flow(match next {
             Some(deadline) => ControlFlow::WaitUntil(deadline),
             None => ControlFlow::Wait,
@@ -508,8 +588,12 @@ impl ApplicationHandler<UserEvent> for TrayApp {
                 let keys: Vec<String> = app
                     .children
                     .iter()
-                    .filter(|(_, s)| s.stopping.is_some_and(|d| Instant::now() >= d))
-                    .map(|(k, _)| k.clone())
+                    .filter(|(_, state)| {
+                        state
+                            .stopping
+                            .is_some_and(|deadline| Instant::now() >= deadline)
+                    })
+                    .map(|(key, _)| key.clone())
                     .collect();
                 for key in keys {
                     if let Some(mut state) = app.children.remove(&key) {
@@ -528,6 +612,10 @@ impl ApplicationHandler<UserEvent> for TrayApp {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Start-up
+// ---------------------------------------------------------------------------
 
 fn main() {
     let event_loop = EventLoop::<UserEvent>::with_user_event()
@@ -554,7 +642,7 @@ fn main() {
         app: None,
         proxy: event_loop.create_proxy(),
     };
-    if let Err(e) = event_loop.run_app(&mut handler) {
-        eprintln!("event loop error: {e}");
+    if let Err(error) = event_loop.run_app(&mut handler) {
+        eprintln!("event loop error: {error}");
     }
 }

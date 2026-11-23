@@ -5,6 +5,10 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use winit::event_loop::EventLoopProxy;
 
+// ---------------------------------------------------------------------------
+// One engine subprocess per watched application
+// ---------------------------------------------------------------------------
+
 #[derive(Debug)]
 pub enum EngineEvent {
     Line { kind: String, message: String },
@@ -45,18 +49,19 @@ pub fn start_watch(
     // The trailing name is the identity used for Windows name tracking.
     args.extend(["--".into(), app.name.clone()]);
 
-    let mut cmd = Command::new(config::engine_path(cfg));
-    cmd.args(&args)
+    let mut command = Command::new(config::engine_path(cfg));
+    command
+        .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
 
-    let mut child = cmd.spawn()?;
+    let mut child = command.spawn()?;
     let stdout = child.stdout.take().expect("piped stdout");
     let key = key.to_string();
 

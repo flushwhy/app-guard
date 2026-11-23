@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+// ---------------------------------------------------------------------------
+// Saved settings
+// ---------------------------------------------------------------------------
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct WatchedApp {
@@ -67,6 +71,10 @@ impl Default for Config {
     }
 }
 
+// ---------------------------------------------------------------------------
+// File paths and loading
+// ---------------------------------------------------------------------------
+
 #[derive(Clone, Debug)]
 pub struct ProcessInfo {
     pub name: String,
@@ -131,7 +139,18 @@ pub fn list_processes() -> Vec<ProcessInfo> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let script = "@(Get-CimInstance Win32_Process | Sort-Object WorkingSetSize -Descending | Select-Object -First 40 @{n='name';e={$_.Name}},@{n='pid';e={$_.ProcessId}},@{n='mb';e={[int]($_.WorkingSetSize/1MB)}},@{n='command';e={if($_.CommandLine){$_.CommandLine}else{$_.Name}}}) | ConvertTo-Json -Compress";
+
+        // Keep the PowerShell command readable. The pieces join into one line.
+        let script = concat!(
+            "@(Get-CimInstance Win32_Process ",
+            "| Sort-Object WorkingSetSize -Descending ",
+            "| Select-Object -First 40 ",
+            "@{n='name';e={$_.Name}},",
+            "@{n='pid';e={$_.ProcessId}},",
+            "@{n='mb';e={[int]($_.WorkingSetSize/1MB)}},",
+            "@{n='command';e={if($_.CommandLine){$_.CommandLine}else{$_.Name}}}",
+            ") | ConvertTo-Json -Compress"
+        );
         let mut c = Command::new("powershell");
         c.args(["-NoProfile", "-Command", script])
             .stdout(Stdio::piped())
@@ -149,14 +168,14 @@ pub fn list_processes() -> Vec<ProcessInfo> {
         };
         return items
             .iter()
-            .filter_map(|v| {
+            .filter_map(|value| {
                 Some(ProcessInfo {
-                    name: v.get("name")?.as_str()?.to_string(),
-                    pid: v.get("pid")?.as_u64()? as u32,
-                    mb: v.get("mb")?.as_u64()? as u32,
-                    command: v
+                    name: value.get("name")?.as_str()?.to_string(),
+                    pid: value.get("pid")?.as_u64()? as u32,
+                    mb: value.get("mb")?.as_u64()? as u32,
+                    command: value
                         .get("command")
-                        .and_then(|s| s.as_str())
+                        .and_then(|text| text.as_str())
                         .unwrap_or("")
                         .to_string(),
                 })
@@ -175,10 +194,10 @@ pub fn list_processes() -> Vec<ProcessInfo> {
         let mut rows: Vec<ProcessInfo> = String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|line| {
-                let mut it = line.trim_start().splitn(3, char::is_whitespace);
-                let pid: u32 = it.next()?.parse().ok()?;
-                let kb: u32 = it.next()?.parse().ok()?;
-                let command = it.next().unwrap_or("").trim().to_string();
+                let mut parts = line.trim_start().splitn(3, char::is_whitespace);
+                let pid: u32 = parts.next()?.parse().ok()?;
+                let kilobytes: u32 = parts.next()?.parse().ok()?;
+                let command = parts.next().unwrap_or("").trim().to_string();
                 let name = command
                     .split_whitespace()
                     .next()
@@ -187,23 +206,28 @@ pub fn list_processes() -> Vec<ProcessInfo> {
                     .next()
                     .unwrap_or("")
                     .to_string();
+
                 if name.is_empty() {
                     None
                 } else {
                     Some(ProcessInfo {
                         name,
                         pid,
-                        mb: kb / 1024,
+                        mb: kilobytes / 1024,
                         command,
                     })
                 }
             })
             .collect();
-        rows.sort_by_key(|p| std::cmp::Reverse(p.mb));
+        rows.sort_by_key(|process| std::cmp::Reverse(process.mb));
         rows.truncate(40);
         rows
     }
 }
+
+// ---------------------------------------------------------------------------
+// Start at login and config editing
+// ---------------------------------------------------------------------------
 
 /// Platform-specific "run at login" toggle, implemented with OS APIs and files only.
 pub fn set_autostart(enabled: bool) {
