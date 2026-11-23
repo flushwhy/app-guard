@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod config;
 mod engine;
 
@@ -435,6 +437,10 @@ impl ApplicationHandler<UserEvent> for TrayApp {
                 .with_icon(make_icon())
                 .with_tooltip("AppGuard")
                 .with_menu(Box::new(Menu::new()))
+                // We refresh the process list and open the menu explicitly on click,
+                // so the native auto-popup would race with that refresh.
+                .with_menu_on_left_click(false)
+                .with_menu_on_right_click(false)
                 .build()
                 .expect("tray icon"),
             menu: Menu::new(),
@@ -483,6 +489,9 @@ impl ApplicationHandler<UserEvent> for TrayApp {
             UserEvent::RefreshMenu => {
                 // Refresh only when the tray icon is clicked, so the process list is current.
                 rebuild_menu(app);
+                // Native click-to-open is disabled above; open the refreshed menu here.
+                #[cfg(any(windows, target_os = "macos"))]
+                app.tray.show_menu();
             }
         }
     }
@@ -531,8 +540,14 @@ fn main() {
     }));
 
     let tray_proxy = event_loop.create_proxy();
-    TrayIconEvent::set_event_handler(Some(move |_| {
-        let _ = tray_proxy.send_event(UserEvent::RefreshMenu);
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        // Ignore hover/move/leave: a process scan on every mouse event makes the UI unusable.
+        if matches!(
+            event,
+            TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. }
+        ) {
+            let _ = tray_proxy.send_event(UserEvent::RefreshMenu);
+        }
     }));
 
     let mut handler = TrayApp {
