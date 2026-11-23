@@ -8,12 +8,33 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
       - uses: ocaml/setup-ocaml@v3
         with:
           ocaml-compiler: 4.14
       - run: opam install dune --yes
       - run: opam exec -- dune build
+
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux GUI build dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+      - run: cargo build --release --manifest-path tray/Cargo.toml
+
+      - name: Adaptive integration tests
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            powershell -NoProfile -File test/adaptive.ps1
+          else
+            bash test/adaptive.sh
+          fi
+
+      - name: Package
+        shell: bash
+        run: bash scripts/package.sh
+
       - uses: actions/upload-artifact@v4
         with:
-          name: app_guard-${{ matrix.os }}
-          path: _build/default/bin/app_guard.exe
+          name: app-guard-${{ matrix.os }}
+          path: dist/app-guard-*/
