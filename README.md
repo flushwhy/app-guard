@@ -1,200 +1,220 @@
 # app-guard
 
-### Adaptive detection and mitigation of leak-shaped memory growth in long-running desktop applications
+**Adaptive detection and mitigation of leak-shaped memory growth in long-running desktop applications**
 
-**Artifact type:** research prototype — native watchdog engine and desktop front-end  
+**Artifact type:** research prototype  
 **Platforms:** Windows, Linux, macOS  
-**Implementation languages:** OCaml (engine), Rust (front-end)  
-**Dependencies:** OCaml Stdlib + `unix`; Rust crates listed in `tray/Cargo.toml`
+**Engine language:** OCaml (Stdlib + `unix`)  
+**Front-end language:** Rust
 
 ---
 
-## Abstract
+## Quick summary
 
-Long-running desktop applications often exhibit gradual, unbounded heap growth that is not detected
-by conventional crash-oriented monitoring. We present `app-guard`, a lightweight watchdog that
-attaches to an *already running* process, learns a per-application baseline of resident memory use,
-and distinguishes sustained growth from transient allocation spikes. When growth crosses an
-adaptive threshold, the system applies a reversible mitigation (`EmptyWorkingSet` on Windows),
-raises an OS notification, or — under explicit opt-in — restarts the application from its captured
-command line. The engine is implemented in OCaml using only the standard library and the `unix`
-library; the user interface is a native Rust tray application. Both components are compiled to
-native executables with no managed runtime dependency (no CLR, no JVM). An integration harness with
-a synthetic leaking workload validates the detection, mitigation, restart, and shutdown paths on
-all three target platforms.
+- **Problem:** a desktop app can stay alive while its memory use keeps growing.
+- **Idea:** learn what is normal for that app, then act only on sustained growth.
+- **Engine:** a small OCaml watchdog. It uses no managed runtime.
+- **Front-end:** a native Rust tray app. It has no command line and no taskbar window.
+- **Attach:** pick an app that is already running. No relaunch is needed.
+- **Actions:** show an OS notification, trim memory on Windows, or restart the app if you opt in.
+- **Tests:** a synthetic leaking app plus scripts that check the engine events on all three platforms.
 
 ---
 
-## 1. Motivation
+## 1. Abstract
 
-Conventional process supervision answers the question *"is this process alive?"*. It does not answer
-*"is this process slowly consuming more memory than its steady state requires?"*. For interactive
-applications that are left open for days, the latter question dominates: the process remains alive
-but degrades system responsiveness until the user manually restarts it.
+Long-running desktop apps often show slow, unbounded heap growth. Crash-oriented monitoring does not catch this. The app stays alive, but the system becomes slower until someone restarts it by hand.
 
-Static memory limits are a poor default for this problem. The appropriate limit depends on the
-application, its workload, and its warm-up behaviour; a value chosen at installation time is either
-too low (false positives during legitimate load) or too high (no useful warning). `app-guard`
-replaces the fixed limit with an *empirical* baseline learned from the observed process and a
-trend test that requires growth to be sustained over multiple samples.
+`app-guard` is a lightweight watchdog for this case. It attaches to a running process. It learns a baseline of normal memory use. It then looks for a sustained upward trend, not a single spike.
 
-A second design constraint is retroactive attachment. Requiring the user to relaunch an application
-through a supervisor is often impractical: the application may have been started by a launcher, a
-shell, or a session manager, and its original command line may be non-trivial. The system therefore
-attaches to a process chosen from a live process list and captures the command line for later
-restart.
+When growth crosses an adaptive threshold, the system acts. It always shows a native OS notification. On Windows it can also call `EmptyWorkingSet`, which is reversible and loses no app state. If the user opts in, it can restart the app from a saved command line.
+
+The watchdog is OCaml with only Stdlib and `unix`. The tray front-end is Rust. Both build to native executables. There is no CLR and no JVM.
+
+An integration harness uses a synthetic leaking workload. It checks attach, baseline learning, detection, mitigation, restart and shutdown.
 
 ---
 
-## 2. Design
+## 2. Motivation
 
-### 2.1 Architecture
+Most process supervisors answer one question:
 
-The system is split into two processes:
+> Is this process alive?
 
-| Component | Language | Responsibility |
+They do not answer this one:
+
+> Is this process slowly using more memory than it needs?
+
+For apps left open for days, the second question matters more. The process stays alive, but it degrades the system.
+
+Fixed memory limits are a weak default. The right limit depends on the app, its workload and its warm-up behaviour. A limit chosen too low causes false alarms. A limit chosen too high never warns.
+
+`app-guard` uses an empirical baseline instead. It learns from the observed process. It also requires growth to persist across several samples.
+
+A second constraint is retroactive attachment. Users often cannot relaunch an app through a supervisor. The app may come from a launcher, a shell or a session manager. Its original command line may be complex. The system therefore attaches to a process chosen from a live list. It captures the command line for later restart.
+
+---
+
+## 3. Design
+
+### 3.1 Architecture
+
+The system has two processes.
+
+| Component | Language | Role |
 |---|---|---|
-| Engine | OCaml (Stdlib + `unix`) | sampling, baseline learning, trend detection, mitigation, restart, shutdown |
-| Tray front-end | Rust | process selection, configuration, per-app supervision, event display, OS notifications |
+| Engine | OCaml, Stdlib + `unix` | sampling, baseline, trend test, trim, restart, shutdown |
+| Tray front-end | Rust | process list, settings, event display, OS notifications |
 
-The tray launches one engine subprocess per watched application. Communication is one-way over
-stdout using a line-oriented event protocol, `AG|KIND|MESSAGE`. Human-readable diagnostics go to
-stderr and are suppressed by the front-end. Shutdown is requested through a sentinel stop file,
-which avoids platform-specific IPC and makes the engine independently testable from a shell or a
-CI runner.
+The tray starts one engine subprocess per watched app.
 
-### 2.2 Attachment model
+The engine writes events to stdout. Each line has this form:
 
-At attach time the engine records:
+```text
+AG|KIND|MESSAGE
+```
 
-* a process identifier, where the platform supplies a stable one;
-* the executable name, used as the durable identity on Windows, where a launched application may
-  hand off to a different process (single-instance behaviour and launchers);
-* the command line, captured from the operating system process table and persisted in the
-  configuration file.
+Human-readable logs go to stderr. The tray hides them.
 
-On Windows the event stream reports `pid 0` for attached processes because identity is maintained by
-executable name rather than by the initial PID. This is intentional and is exercised by the
-integration tests.
+Shutdown uses a sentinel stop file. This avoids platform-specific IPC. It also lets a test script drive the engine directly.
 
-### 2.3 Adaptive decision procedure
+### 3.2 Attachment
 
-The detector operates on periodic resident-set samples. After a warm-up window (default 180 s) the
-engine maintains a rolling baseline. A mitigation is considered when either:
+At attach time, the engine records three things:
 
-1. the current sample exceeds the baseline by a fixed margin (default 150 MB), or by a relative
-   margin (default 25 % of baseline), whichever is larger; or
-2. a linear trend over recent samples exceeds a sustained-growth threshold (default 50 MB).
+1. The process id, when the platform gives a stable one.
+2. The executable name, used as the durable identity on Windows.
+3. The command line, captured from the OS process table.
 
-Requiring persistence avoids reacting to short-lived allocation bursts. Two rate limits bound the
-impact of false positives: a cooldown between actions (default 300 s) and a ceiling of four actions
-per hour. The tunable parameters are exposed as engine flags but are not required for normal
-operation; the tray applies the defaults and asks the user for no thresholds.
+Windows apps can hand off to another process. Single-instance apps and launchers do this. The engine keeps following the executable name in that case.
 
-Learned baselines are written back to the configuration file, so restarting the front-end does not
-discard the model and restart learning from zero.
+On Windows, attach events report `pid 0`. This is intentional. Identity is held by name, not by the first pid. The tests cover this case.
 
-### 2.4 Mitigation actions
+### 3.3 Adaptive decision
 
-The available actions are ordered by invasiveness:
+The engine samples resident memory on a timer.
 
-1. **Notify.** Always performed. Every state transition — attach, warning, trim, restart, stop —
-   raises a native OS notification (Windows toast, D-Bus notification on Linux, `NSUserNotification`
-   on macOS).
-2. **Trim.** On Windows, `EmptyWorkingSet` releases resident pages that are not currently needed.
-   This is reversible and does not terminate the application or lose its state. There is no safe
-   external per-process trim API on Linux or macOS; on those platforms the system reports the
-   detection but deliberately takes no memory action.
-3. **Restart.** Opt-in only. When enabled, restart is the *first* adaptive action, before any trim:
-   a fresh process often relieves growth more effectively than trimming the existing one. The saved
-   command line is re-executed. The tray menu label — *Auto-restart (restarts before trim)* — states
-   this ordering explicitly.
+After a 180-second warm-up, it keeps a rolling baseline. It considers an action when either test passes:
 
-Toggling restart re-launches only the watcher subprocess; it never restarts the supervised
-application by itself.
+- current use is more than **150 MB** above baseline, or more than **25 %** of baseline, whichever is larger;
+- a linear trend over recent samples exceeds **50 MB**.
 
-### 2.5 Shutdown semantics
+Requiring persistence avoids reacting to short allocation bursts.
 
-On Ctrl-C, SIGTERM, or *Quit*, the engine first requests a cooperative close and then force-stops the
-supervised application after one second. This prevents a watched application from being left alive
-without supervision. Attached Windows processes are covered by the same path even though their PID
-is reported as zero; this case was identified by the integration harness and corrected (see §4).
+Two rate limits reduce false positives:
+
+- a **5-minute** cooldown between actions;
+- at most **4 actions per hour**.
+
+These values are engine defaults. The tray applies them. The user does not enter thresholds.
+
+Learned baselines are saved to the config file. Restarting the tray does not discard them.
+
+### 3.4 Mitigation actions
+
+Actions are ordered from least to most invasive.
+
+1. **Notify.** Always done. Every state change shows a native notification.
+2. **Trim.** Windows-only. `EmptyWorkingSet` releases pages that are not needed now. It does not close the app. Linux and macOS have no safe external trim API. There, the engine detects and notifies, but does not trim.
+3. **Restart.** Opt-in only. When enabled, restart is the **first** action, before trim. A fresh process often clears growth better than trimming the old one.
+
+The saved command line is used for restart. The tray menu says **Auto-restart (restarts before trim)** so this order is explicit.
+
+Toggling restart only restarts the watcher. It never restarts the supervised app by itself.
+
+### 3.5 Shutdown
+
+On Ctrl-C, SIGTERM or **Quit**, the engine asks the app to close. After one second it force-stops the app if needed.
+
+This prevents a watched app from being left alive without supervision. Attached Windows processes are covered too, even though their reported pid is zero. The integration harness found a defect here and the fix is described in Section 5.3.
 
 ---
 
-## 3. Implementation
+## 4. Implementation
 
-### 3.1 Platform mechanisms
+### 4.1 Platform mechanisms
 
 | Operation | Linux / macOS | Windows |
 |---|---|---|
-| memory sample | `ps`, process plus all children | `tasklist`, all processes with the executable name |
+| memory sample | `ps`, app plus children | `tasklist`, all processes with the exe name |
 | graceful stop | SIGTERM, 10 s, then SIGKILL | `taskkill /T`, 10 s, then `taskkill /F /T` |
-| adaptive trim | unavailable — notification only | `EmptyWorkingSet` via PowerShell |
-| notification | D-Bus / `NSUserNotification` | Windows toast (`notify-rust`) |
+| adaptive trim | not available, notification only | `EmptyWorkingSet` via PowerShell |
+| notification | D-Bus / `NSUserNotification` | Windows toast, via `notify-rust` |
 | start at login | XDG autostart / LaunchAgent | Registry Run key |
 
-### 3.2 Reliability measures
+### 4.2 Reliability measures
 
-* Process identity survives launcher hand-off on Windows by following the executable name.
-* A restart reuses the captured command line and resets the sampling counters.
-* Graceful and forced shutdown both clean up the stop file and the supervised process.
-* Configuration is plain JSON, human-editable through *Edit config file…*.
+- Windows process identity survives launcher hand-off.
+- Restart reuses the saved command line.
+- Restart resets the memory counters.
+- Graceful and forced shutdown both clean up the stop file and the supervised app.
+- The config file is plain JSON and can be edited in place.
 
-### 3.3 Configuration
+### 4.3 Config file
 
-Settings are stored at:
+The config file is stored at:
 
-* Windows: `%APPDATA%\app-guard\config.json`
-* Linux/macOS: `$XDG_CONFIG_HOME/app-guard/config.json`, or `~/.config/app-guard/config.json`
+- Windows: `%APPDATA%\app-guard\config.json`
+- Linux / macOS: `$XDG_CONFIG_HOME/app-guard/config.json`, or `~/.config/app-guard/config.json`
 
-If the engine is not co-located with the tray binary, set `"engine": "/path/to/app_guard.exe"`.
+If the engine is not next to the tray binary, set:
 
-For reference, the engine flags consumed by the front-end are:
-
+```json
+"engine": "/path/to/app_guard.exe"
 ```
+
+The engine flags used by the tray are:
+
+```text
 --events --stop-file PATH --adaptive --attach-name NAME --attach-pid PID
 --auto-restart --restart-command COMMAND --baseline MB --warmup SECONDS
 --growth-mb MB --trend-mb MB --cooldown SECONDS --every SECONDS --for SECONDS
 ```
 
-The original manual flags (`--trim`, `--notify`, `--restart`, `--for`, `--respawn`, `--`) remain
-supported:
+The original manual flags still work:
 
-```
+```text
 _build/default/bin/app_guard.exe --trim 2500 --notify 3000 --restart 4000 --for 30 -- Nzxt.exe
 ```
 
+Human-readable logs stay on stderr. The tray hides them.
+
 ---
 
-## 4. Evaluation
+## 5. Evaluation
 
-### 4.1 Testbed
+### 5.1 Testbed
 
-`test/leaky.rs` is a synthetic workload that commits a configurable number of megabytes at a
-configurable interval and touches each allocation to force page commitment. It provides a
-deterministic, observable growth signal against which the detector can be evaluated without
-depending on a particular real application's behaviour.
+`test/leaky.rs` is a synthetic workload. It commits a set number of megabytes at a set interval. It touches each block so pages are really committed.
 
-`test/adaptive.ps1` (Windows) and `test/adaptive.sh` (Linux/macOS) compile the workload, start it,
-attach the engine, and assert the emitted event sequence. They exercise two cases:
+This gives a deterministic growth signal. The test does not depend on the behaviour of a particular real app.
 
-* **C1 — trim-only:** baseline learning, sustained-growth detection, `AG|trim` (or `AG|warn` where
-  trimming is unavailable), and stop-file shutdown.
-* **C2 — opt-in restart:** the same detection path followed by `AG|restart` and
-  `AG|start|restarted ... saved command`; the harness additionally checks that the OS process ID
-  changed, confirming that a new process was actually created.
+Two harnesses exist:
 
-Accelerated parameters (`--warmup 2 --baseline 10 --growth-mb 10 --trend-mb 5 --cooldown 5`) are
-used so each case completes in seconds rather than minutes. These alter only the time and size
-constants of the decision procedure, not the control flow under test.
+- `test/adaptive.ps1` for Windows;
+- `test/adaptive.sh` for Linux and macOS.
 
-### 4.2 Results
+Each harness compiles the workload and starts it. It then attaches the engine and checks the event sequence.
 
-Observed on Windows 11 with the compiled engine and workload:
+Two cases are run:
 
+1. **Trim only.** Checks baseline learning, growth detection, `AG|trim` (or `AG|warn` where trim is unavailable), and stop-file shutdown.
+2. **Opt-in restart.** Checks the same detection, then `AG|restart` and `AG|start|restarted ... saved command`. It also checks that the OS process id changed.
+
+Accelerated values are used so each case finishes in seconds:
+
+```text
+--warmup 2  --baseline 10  --growth-mb 10  --trend-mb 5  --cooldown 5
 ```
-== C1: trim-only ==
+
+These change only the time and size constants. The control flow under test is unchanged.
+
+### 5.2 Observed result
+
+Observed on Windows 11:
+
+```text
+== trim only ==
 AG|start|attached to ag-test-leaky.exe (pid 0)
 AG|baseline|learned baseline 10 MB
 AG|status|33
@@ -205,7 +225,7 @@ AG|status|93
 AG|trim|93 MB is leak-shaped growth: trimming ag-test-leaky.exe
 AG|stop|app-guard stopped
 
-== C2: opt-in restart ==
+== opt-in restart ==
 AG|start|attached to ag-test-leaky.exe (pid 0)
 AG|baseline|learned baseline 10 MB
 AG|status|33
@@ -222,26 +242,29 @@ AG|stop|app-guard stopped
 ADAPTIVE TESTS PASSED
 ```
 
-The restart case reported replacement of PID 36148 by PID 40080. Both cases confirmed that the
-supervised process was gone after engine shutdown.
+The restart case replaced pid 36148 with pid 40080. Both cases confirmed that the supervised app was gone after engine shutdown.
 
-### 4.3 Defect found during evaluation
+### 5.3 Defect found during evaluation
 
-The first harness run exposed a shutdown defect: because attached Windows processes are tracked by
-executable name with a reported PID of zero, the shutdown path skipped terminating the supervised
-application. The condition in `bin/app_guard.ml` was amended to treat a non-empty `attach_name` as
-sufficient evidence that a process must be stopped, after which both cases passed. This is reported
-here because it illustrates the value of asserting postconditions (process absence) rather than
-only observing event output.
+The first harness run found a shutdown defect.
+
+Attached Windows apps are tracked by executable name. Their reported pid is zero. The shutdown path skipped stopping the app because it only checked the pid.
+
+The condition in `bin/app_guard.ml` was changed. A non-empty `attach_name` now also means the app must be stopped. Both cases passed after that change.
+
+This is reported here because the harness checks postconditions, not just event output.
 
 ---
 
-## 5. Reproducibility
+## 6. Reproducibility
 
-### 5.1 Build
+### 6.1 Build
 
-Requirements: opam 2.2+ with dune; Rust 1.85+; on Linux, GTK 3, libappindicator and libxdo
-development packages.
+Requirements:
+
+- opam 2.2+ with dune;
+- Rust 1.85+;
+- on Linux: GTK 3, libappindicator and libxdo development packages.
 
 ```sh
 dune build
@@ -249,10 +272,14 @@ cargo build --release --manifest-path tray/Cargo.toml
 ./scripts/package.sh          # or: powershell -File scripts/package.ps1
 ```
 
-`package.sh` and `package.ps1` copy both native binaries and this document into
-`dist/app-guard-<os>/`. Reference binary sizes on Windows: tray ≈ 490 KB, engine ≈ 1.5 MB.
+The package scripts copy both native binaries and this file into `dist/app-guard-<os>/`.
 
-### 5.2 Tests
+Reference sizes on Windows:
+
+- tray: about 490 KB;
+- engine: about 1.5 MB.
+
+### 6.2 Tests
 
 ```powershell
 powershell -NoProfile -File test/adaptive.ps1    # Windows
@@ -263,61 +290,62 @@ bash test/adaptive.sh                            # Linux / macOS
 ./test.sh                                        # legacy engine self-check
 ```
 
-The legacy self-check covers fixed-threshold memory restart, crash respawn and shutdown cleanup.
-CI (`.github/workflows/build.yml`) builds and packages all three platforms and runs the adaptive
-integration tests on each.
+The legacy self-check covers fixed-threshold restart, crash respawn and shutdown cleanup.
+
+CI is defined in `.github/workflows/build.yml`. It builds and packages all three platforms. It also runs the adaptive tests on each.
 
 ---
 
-## 6. Limitations and threats to validity
+## 7. Limitations and threats to validity
 
-* Resident-set size is an imperfect proxy for an application's live heap; OS paging and sharing can
-  influence samples. The trend test mitigates, but does not eliminate, this.
-* The evaluation uses a synthetic allocator rather than a representative set of real applications.
-  Results demonstrate that the control path works, not the false-positive rate under arbitrary
-  workloads.
-* External per-process memory reclamation is not available on Linux or macOS; the detector is
-  portable but the trim action is platform-specific.
-* Automatic restart discards unsaved application state. It is disabled by default and must be
-  enabled per application after reviewing the captured command line.
-* Windows process identity by executable name can conflate multiple instances of the same binary.
-* The release binary has been compiled and exercised locally on Windows only; Linux and macOS code
-  paths are covered by CI but were not run in the environment where these results were produced.
+- Resident set size is only a proxy for live heap use. OS paging and sharing affect samples.
+- The trend test reduces false positives. It does not remove them.
+- The evaluation uses a synthetic allocator, not real applications. It shows that the control path works. It does not measure the false-positive rate under arbitrary workloads.
+- Linux and macOS have no external per-process trim API. Detection is portable. Trimming is not.
+- Restart discards unsaved app state. It is off by default. Check the saved command before enabling it.
+- On Windows, tracking by executable name can merge several instances of the same binary.
+- The release binary was built and run locally on Windows only. Linux and macOS paths are covered by CI, but were not run in the same environment as the results above.
 
 ---
 
-## 7. Artifact contents
+## 8. Artifact contents
 
 | Path | Description |
 |---|---|
 | `bin/app_guard.ml` | OCaml watchdog engine |
-| `tray/` | Rust tray front-end and configuration model |
+| `tray/` | Rust tray front-end and config model |
 | `test/leaky.rs` | synthetic memory-growth workload |
 | `test/adaptive.ps1`, `test/adaptive.sh` | integration harnesses |
 | `test.sh` | legacy engine self-check |
 | `scripts/` | packaging scripts |
-| `.github/workflows/build.yml` | cross-platform build, test and release workflow |
+| `.github/workflows/build.yml` | cross-platform build, test and release |
 
 ---
 
-## Appendix A — Operating the front-end
+## Appendix A — Using the front-end
 
-1. Place `appguard-tray` (`appguard-tray.exe` on Windows) and the OCaml engine `app_guard.exe` in
-   the same directory.
-2. Start the tray application; a shield icon appears in the system tray or menu bar.
-3. Select **Add running app…** and choose a process. Attachment is immediate; no relaunch or
-   threshold entry is required.
-4. Each watched application has a submenu showing **Watching — N MB**, **Stop watching**,
-   **Auto-restart (restarts before trim)** and **Remove**.
+1. Put `appguard-tray` (`appguard-tray.exe` on Windows) and `app_guard.exe` in the same folder.
+2. Start the tray app. A shield icon appears in the notification area. There is no taskbar window.
+3. Click the shield. If the icon is hidden, open the `^` overflow on Windows 11.
+4. Choose **Add a running app...** and pick a process.
+5. Each watched app has a submenu with:
+   - **Watching, N MB used**;
+   - **Stop watching** / **Start watching**;
+   - **Auto-restart (restarts before trim)**;
+   - **Remove**.
 
-## Appendix B — Interpretation of event kinds
+Adding an app attaches immediately. You do not relaunch it and you do not enter a threshold.
+
+Quitting the tray stops every watched app. This is part of the shutdown design.
+
+## Appendix B — Event kinds
 
 | Kind | Meaning |
 |---|---|
-| `start` | attached to, or restarted, the supervised process |
-| `status` | periodic resident-set sample in MB |
-| `baseline` | learned baseline established or updated |
-| `warn` | leak-shaped growth detected on a platform without trim support |
+| `start` | attached to, or restarted, the supervised app |
+| `status` | periodic resident set sample in MB |
+| `baseline` | learned baseline set or updated |
+| `warn` | growth detected, trim unavailable on this platform |
 | `trim` | `EmptyWorkingSet` applied |
-| `restart` | opt-in restart initiated |
-| `stop` | engine shutting down, supervised process terminated |
+| `restart` | opt-in restart started |
+| `stop` | engine shutting down, supervised app stopped |
