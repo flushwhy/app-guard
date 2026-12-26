@@ -75,6 +75,8 @@ function Invoke-AdaptiveTest {
   $actionPattern = if ($AutoRestart) { 'AG\|restart\|.*leak-shaped growth' } else { 'AG\|trim\|.*leak-shaped growth' }
   $ok = (Wait-ForEvent $out 'AG\|start\|attached' 10) -and
         (Wait-ForEvent $out 'AG\|baseline\|learned baseline' 10) -and
+        (Wait-ForEvent $out 'AG\|status\|ram=[0-9]+ baseline=[0-9]+ trend=(flat|rising|spike)' 10) -and
+        (Wait-ForEvent $out 'AG\|status\|.*trend=rising' 25) -and
         (Wait-ForEvent $out $actionPattern 25)
   if (-not $ok) { $script:Failed = $true; Write-Host 'FAIL: expected events were not emitted' }
 

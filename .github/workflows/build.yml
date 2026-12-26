@@ -13,12 +13,16 @@ jobs:
         with:
           ocaml-compiler: 4.14
       - run: opam install dune --yes
+      - name: OCaml unit tests
+        run: opam exec -- dune runtest
       - run: opam exec -- dune build
 
       - uses: dtolnay/rust-toolchain@stable
       - name: Linux GUI build dependencies
         if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+      - name: Rust unit tests
+        run: cargo test --manifest-path tray/Cargo.toml
       - run: cargo build --release --manifest-path tray/Cargo.toml
 
       - name: Adaptive integration tests

@@ -6,7 +6,7 @@ mod engine;
 use config::{Config, ProcessInfo, WatchedApp};
 use engine::EngineEvent;
 use std::collections::HashMap;
-use std::process::Child;
+use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 use tray_icon::menu::{
@@ -32,13 +32,15 @@ pub enum UserEvent {
 struct WatchState {
     child: Child,
     stopping: Option<Instant>,
-    last_mb: Option<u32>,
+    snapshot: Option<engine::StatusSnapshot>,
+    stop_seen: bool,
 }
 
 struct AppMenu {
     status: MenuItem,
     toggle: MenuItem,
     auto_restart: CheckMenuItem,
+    restart_engine: MenuItem,
     #[allow(dead_code)] // keeps the menu item alive
     remove: MenuItem,
 }
@@ -48,11 +50,15 @@ struct MenuHandles {
     login: CheckMenuItem,
     entries: Vec<(String, ProcessInfo)>,
     apps: HashMap<String, AppMenu>,
+    updater: MenuItem,
 }
 
 struct App {
     cfg: Config,
     children: HashMap<String, WatchState>,
+    crashed: HashMap<String, String>,
+    restart_backoff: HashMap<String, engine::RestartBackoff>,
+    restart_due: HashMap<String, Instant>,
     tray: TrayIcon,
     #[allow(dead_code)] // keeps the native menu alive
     menu: Menu,
@@ -155,6 +161,12 @@ fn build_menu(cfg: &Config, processes: &[ProcessInfo]) -> (Menu, MenuHandles) {
             watched.auto_restart,
             None,
         );
+        let restart_engine = MenuItem::with_id(
+            MenuId::new(format!("watch:{index}:restart_engine")),
+            "Restart engine",
+            false,
+            None,
+        );
         let remove = MenuItem::with_id(
             MenuId::new(format!("watch:{index}:remove")),
             "Remove",
@@ -164,6 +176,7 @@ fn build_menu(cfg: &Config, processes: &[ProcessInfo]) -> (Menu, MenuHandles) {
 
         submenu.append(&app_status).unwrap();
         submenu.append(&toggle).unwrap();
+        submenu.append(&restart_engine).unwrap();
         submenu.append(&auto_restart).unwrap();
         submenu.append(&PredefinedMenuItem::separator()).unwrap();
         submenu.append(&remove).unwrap();
@@ -174,6 +187,7 @@ fn build_menu(cfg: &Config, processes: &[ProcessInfo]) -> (Menu, MenuHandles) {
                 status: app_status,
                 toggle,
                 auto_restart,
+                restart_engine,
                 remove,
             },
         );
@@ -190,6 +204,13 @@ fn build_menu(cfg: &Config, processes: &[ProcessInfo]) -> (Menu, MenuHandles) {
         None,
     );
     menu.append(&login).unwrap();
+    let updater = MenuItem::with_id(
+        MenuId::new("update"),
+        "Hand off to updater3000",
+        cfg.updater3000_enabled,
+        None,
+    );
+    menu.append(&updater).unwrap();
     let quit = MenuItem::with_id(MenuId::new("quit"), "Quit", true, None);
     menu.append(&quit).unwrap();
 
@@ -198,16 +219,20 @@ fn build_menu(cfg: &Config, processes: &[ProcessInfo]) -> (Menu, MenuHandles) {
         login,
         entries,
         apps,
+        updater,
     };
     (menu, handles)
 }
 
 fn refresh(app: &mut App) {
     let watched_count = app.children.len();
-    app.handles.status.set_text(&format!(
-        "AppGuard: {watched_count} apps watched"
-    ));
+    app.handles
+        .status
+        .set_text(&format!("AppGuard: {watched_count} apps watched"));
     app.handles.login.set_checked(app.cfg.start_at_login);
+    app.handles
+        .updater
+        .set_enabled(app.cfg.updater3000_enabled && app.cfg.updater3000_command.is_some());
 
     for watched in app.cfg.apps.iter() {
         let key = config::watch_key(watched);
@@ -216,10 +241,22 @@ fn refresh(app: &mut App) {
         };
 
         let state = app.children.get(&key);
-        let status_text = match state.and_then(|item| item.last_mb) {
-            Some(megabytes) => format!("Watching, {megabytes} MB used"),
-            None if state.is_some() => "Watching, waiting for memory data".to_string(),
-            _ => "Stopped".to_string(),
+        let status_text = if let Some(reason) = app.crashed.get(&key) {
+            format!("Engine crashed: {reason}")
+        } else if let Some(snapshot) = state.and_then(|item| item.snapshot) {
+            let trend = match snapshot.trend {
+                engine::Trend::Flat => "flat",
+                engine::Trend::Rising => "rising",
+                engine::Trend::Spike => "spike",
+            };
+            format!(
+                "RAM {} MB · base {} MB · {trend}",
+                snapshot.ram_mb, snapshot.baseline_mb
+            )
+        } else if state.is_some() {
+            "Watching · waiting for memory data".to_string()
+        } else {
+            "Stopped".to_string()
         };
 
         handles.status.set_text(&status_text);
@@ -228,6 +265,9 @@ fn refresh(app: &mut App) {
         } else {
             "Start watching"
         });
+        handles
+            .restart_engine
+            .set_enabled(state.is_none() && app.crashed.contains_key(&key));
         handles.auto_restart.set_checked(watched.auto_restart);
     }
 
@@ -264,7 +304,10 @@ fn notify(kind: &str, message: &str) {
     };
 
     let mut notification = notify_rust::Notification::new();
-    notification.appname("AppGuard").summary(title).body(message);
+    notification
+        .appname("AppGuard")
+        .summary(title)
+        .body(message);
 
     if let Err(error) = notification.show() {
         eprintln!("notification failed: {error}");
@@ -295,17 +338,21 @@ fn start_watch(app: &mut App, key: &str) {
     };
     match engine::start_watch(&app.cfg, &watched, key, app.proxy.clone()) {
         Ok(child) => {
+            app.crashed.remove(key);
+            app.restart_due.remove(key);
             app.children.insert(
                 key.to_string(),
                 WatchState {
                     child,
                     stopping: None,
-                    last_mb: None,
+                    snapshot: None,
+                    stop_seen: false,
                 },
             );
             refresh(app);
         }
         Err(error) => {
+            app.crashed.insert(key.to_string(), error.to_string());
             eprintln!("watcher start failed for {}: {error}", watched.name);
             notify(
                 "error",
@@ -314,6 +361,7 @@ fn start_watch(app: &mut App, key: &str) {
                     watched.name, error
                 ),
             );
+            refresh(app);
         }
     }
 }
@@ -321,17 +369,17 @@ fn start_watch(app: &mut App, key: &str) {
 /// Ask the engine to stop. The watcher is force-closed two seconds later.
 fn request_stop(app: &mut App, key: &str) {
     if let Some(state) = app.children.get_mut(key) {
-        engine::stop(key);
-        state.stopping = Some(Instant::now() + Duration::from_secs(2));
+        engine::request_stop(key);
+        state.stopping = Some(Instant::now() + Duration::from_secs(7));
     }
 }
 
 /// Ask every engine to stop, then close any watcher that is still running.
 fn stop_all(app: &mut App) {
     for key in app.children.keys() {
-        engine::stop(key);
+        engine::request_stop(key);
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(7);
     while Instant::now() < deadline {
         let all_stopped = app
             .children
@@ -347,6 +395,70 @@ fn stop_all(app: &mut App) {
         let _ = state.child.kill();
         let _ = state.child.wait();
     }
+}
+
+fn engines_stopped_cleanly(app: &mut App) -> Result<bool, String> {
+    let mut all_stopped = true;
+
+    for (key, state) in app.children.iter_mut() {
+        match state.child.try_wait() {
+            Ok(Some(status)) if status.success() => {}
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "Engine {key} exited with code {}. updater3000 was not started.",
+                    status.code().unwrap_or(-1)
+                ));
+            }
+            Ok(None) => all_stopped = false,
+            Err(error) => {
+                return Err(format!(
+                    "Could not check whether engine {key} stopped: {error}. updater3000 was not started."
+                ));
+            }
+        }
+    }
+
+    Ok(all_stopped)
+}
+
+fn handoff_to_updater(app: &mut App) -> Result<(), String> {
+    if !app.cfg.updater3000_enabled {
+        return Err("The updater3000 hook is not enabled in the settings.".into());
+    }
+    let command = app
+        .cfg
+        .updater3000_command
+        .as_deref()
+        .filter(|command| !command.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "The updater3000 command is not configured.".to_string())?;
+
+    for key in app.children.keys() {
+        engine::request_stop(key);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if engines_stopped_cleanly(app)? {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(
+                "One or more app-guard engines did not stop within ten seconds. updater3000 was not started."
+                    .into(),
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    for (key, mut state) in app.children.drain() {
+        let _ = state.child.wait();
+        let _ = std::fs::remove_file(config::stop_file(&key));
+    }
+    Command::new(&command)
+        .spawn()
+        .map_err(|error| format!("Could not start updater3000: {error}"))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -400,12 +512,21 @@ fn handle_menu(app: &mut App, menu_id: &str) {
                 rebuild_menu(app);
             }
             "refresh" => rebuild_menu(app),
+            "update" => {
+                if let Err(error) = handoff_to_updater(app) {
+                    notify("error", &error);
+                }
+            }
             _ => {}
         }
         return;
     };
-    let Ok(index) = index.parse::<usize>() else { return };
-    let Some(watched) = app.cfg.apps.get(index).cloned() else { return };
+    let Ok(index) = index.parse::<usize>() else {
+        return;
+    };
+    let Some(watched) = app.cfg.apps.get(index).cloned() else {
+        return;
+    };
     let key = config::watch_key(&watched);
 
     match action {
@@ -413,11 +534,26 @@ fn handle_menu(app: &mut App, menu_id: &str) {
             if app.children.contains_key(&key) {
                 request_stop(app, &key);
             } else {
+                app.crashed.remove(&key);
+                app.restart_due.remove(&key);
+                app.restart_backoff.insert(
+                    key.clone(),
+                    engine::RestartBackoff::new(3, Duration::from_secs(2)),
+                );
                 start_watch(app, &key);
             }
         }
         "restart" => {
             watched_auto_restart(app, index, &key);
+        }
+        "restart_engine" => {
+            app.crashed.remove(&key);
+            app.restart_due.remove(&key);
+            app.restart_backoff.insert(
+                key.clone(),
+                engine::RestartBackoff::new(3, Duration::from_secs(2)),
+            );
+            start_watch(app, &key);
         }
         "remove" => {
             request_stop(app, &key);
@@ -449,9 +585,7 @@ fn watched_auto_restart(app: &mut App, index: usize, key: &str) {
     let next_action = if enabled { "restart" } else { "trim" };
     notify(
         "info",
-        &format!(
-            "Auto-restart {setting} for {name}. The next action will {next_action}."
-        ),
+        &format!("Auto-restart {setting} for {name}. The next action will {next_action}."),
     );
 }
 
@@ -460,9 +594,14 @@ fn handle_engine_event(app: &mut App, key: &str, event: EngineEvent) {
         EngineEvent::Line { kind, message } => match kind.as_str() {
             "status" => {
                 if let Some(state) = app.children.get_mut(key) {
-                    state.last_mb = message.parse::<u32>().ok();
+                    state.snapshot = engine::parse_status(&message);
                 }
                 refresh(app);
+            }
+            "stop" => {
+                if let Some(state) = app.children.get_mut(key) {
+                    state.stop_seen = true;
+                }
             }
             "baseline" => {
                 if let Some(megabytes) = message
@@ -483,7 +622,72 @@ fn handle_engine_event(app: &mut App, key: &str, event: EngineEvent) {
             _ => notify(&kind, &format!("{}: {}", watched_name(app, key), message)),
         },
         EngineEvent::Exited => {
+            let expected_stop = app
+                .children
+                .get(key)
+                .is_some_and(|state| state.stop_seen || state.stopping.is_some())
+                || config::stop_file(key).exists();
+            let mut exit_status = app
+                .children
+                .get_mut(key)
+                .and_then(|state| state.child.try_wait().ok().flatten());
+            if exit_status.is_none() {
+                if let Some(state) = app.children.get_mut(key) {
+                    let _ = state.child.kill();
+                    exit_status = state.child.wait().ok();
+                }
+            }
+            let crashed = engine::unexpected_exit(exit_status, expected_stop);
             app.children.remove(key);
+            let _ = std::fs::remove_file(config::stop_file(key));
+
+            if crashed {
+                let reason = match exit_status {
+                    Some(status) if !status.success() => {
+                        format!("exit code {}", status.code().unwrap_or(-1))
+                    }
+                    Some(_) => "engine exited without a stop request".to_string(),
+                    None => "engine stopped unexpectedly".to_string(),
+                };
+                app.crashed.insert(key.to_string(), reason.clone());
+                notify(
+                    "giveup",
+                    &format!(
+                        "{}: {reason}. Choose Restart engine to try again.",
+                        watched_name(app, key)
+                    ),
+                );
+
+                if app.cfg.auto_restart_engine {
+                    let backoff = app
+                        .restart_backoff
+                        .entry(key.to_string())
+                        .or_insert_with(|| engine::RestartBackoff::new(3, Duration::from_secs(2)));
+                    if let Some(delay) = backoff.next_delay() {
+                        app.restart_due
+                            .insert(key.to_string(), Instant::now() + delay);
+                        notify(
+                            "respawn",
+                            &format!(
+                                "{}: retrying in {} seconds.",
+                                watched_name(app, key),
+                                delay.as_secs()
+                            ),
+                        );
+                    } else {
+                        notify(
+                            "giveup",
+                            &format!(
+                                "{}: automatic engine restart limit reached.",
+                                watched_name(app, key)
+                            ),
+                        );
+                    }
+                }
+            } else {
+                app.crashed.remove(key);
+                app.restart_due.remove(key);
+            }
             refresh(app);
         }
     }
@@ -503,6 +707,9 @@ impl ApplicationHandler<UserEvent> for TrayApp {
         let mut app = App {
             cfg,
             children: HashMap::new(),
+            crashed: HashMap::new(),
+            restart_backoff: HashMap::new(),
+            restart_due: HashMap::new(),
             tray: TrayIconBuilder::new()
                 .with_icon(make_icon())
                 .with_tooltip("AppGuard")
@@ -525,6 +732,12 @@ impl ApplicationHandler<UserEvent> for TrayApp {
                 ),
                 entries: Vec::new(),
                 apps: HashMap::new(),
+                updater: MenuItem::with_id(
+                    MenuId::new("update"),
+                    "Hand off to updater3000",
+                    false,
+                    None,
+                ),
             },
             proxy: self.proxy.clone(),
         };
@@ -542,12 +755,7 @@ impl ApplicationHandler<UserEvent> for TrayApp {
         self.app = Some(app);
     }
 
-    fn window_event(
-        &mut self,
-        _elwt: &ActiveEventLoop,
-        _window_id: WindowId,
-        _event: WindowEvent,
-    ) {
+    fn window_event(&mut self, _elwt: &ActiveEventLoop, _window_id: WindowId, _event: WindowEvent) {
     }
 
     fn user_event(&mut self, elwt: &ActiveEventLoop, event: UserEvent) {
@@ -574,16 +782,29 @@ impl ApplicationHandler<UserEvent> for TrayApp {
 
     fn about_to_wait(&mut self, elwt: &ActiveEventLoop) {
         let Some(app) = self.app.as_mut() else { return };
-        let next = app
+        let next_stop = app
             .children
             .values()
             .filter_map(|state| state.stopping)
             .min();
+        let next_restart = app.restart_due.values().copied().min();
+        let next = next_stop.into_iter().chain(next_restart).min();
         elwt.set_control_flow(match next {
             Some(deadline) => ControlFlow::WaitUntil(deadline),
             None => ControlFlow::Wait,
         });
-        if let Some(deadline) = next {
+        let due_restarts: Vec<String> = app
+            .restart_due
+            .iter()
+            .filter(|(_, deadline)| Instant::now() >= **deadline)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in due_restarts {
+            app.restart_due.remove(&key);
+            app.crashed.remove(&key);
+            start_watch(app, &key);
+        }
+        if let Some(deadline) = next_stop {
             if Instant::now() >= deadline {
                 let keys: Vec<String> = app
                     .children
