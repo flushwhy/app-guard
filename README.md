@@ -269,17 +269,56 @@ Requirements:
 ```sh
 dune build
 cargo build --release --manifest-path tray/Cargo.toml
-./scripts/package.sh          # or: powershell -File scripts/package.ps1
+./scripts/package.sh 0.1.0
 ```
 
-The package scripts copy both native binaries and this file into `dist/app-guard-<os>/`.
+On Windows, use:
+
+```powershell
+powershell -NoProfile -File scripts/package.ps1 -Version 0.1.0
+```
+
+The version argument is optional. If omitted, each script reads it from
+`tray/Cargo.toml`. The result is a versioned archive in `dist/`:
+
+- Linux and macOS: `app-guard-<version>-<os>.tar.gz`
+- Windows: `app-guard-<version>-windows.zip`
+
+### 6.2 Verify a release
+
+Download the archive and `SHA256SUMS` from the GitHub Release. Check the file
+hash before opening the archive:
+
+```sh
+# Linux
+sha256sum -c SHA256SUMS
+
+# macOS
+shasum -a 256 -c SHA256SUMS
+```
+
+You can also verify the signed build provenance:
+
+```sh
+gh attestation verify app-guard-0.1.0-linux.tar.gz --repo flushwhy/app-guard
+```
+
+The attestation command works for each release archive. The `SHA256SUMS` file
+is attested too.
+
+The release workflow uses a `RELEASE_PLEASE_TOKEN` repository secret. Set it to a
+GitHub token that can write contents, issues and pull requests. This lets the
+release tag start the archive build and publish workflow.
+
+> **License:** This project is distributed under the BSD 3-Clause License.
+> See [`LICENSE`](LICENSE) for the full terms.
 
 Reference sizes on Windows:
 
 - tray: about 490 KB;
 - engine: about 1.5 MB.
 
-### 6.2 Tests
+### 6.3 Tests
 
 ```powershell
 powershell -NoProfile -File test/adaptive.ps1    # Windows
