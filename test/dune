@@ -1,0 +1,3 @@
+(test
+ (name adaptive_unit)
+ (libraries adaptive_core))

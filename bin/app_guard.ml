@@ -193,6 +193,7 @@ let growth_since = ref None
 let last_action = ref 0.
 let action_count = ref 0
 let window_start = ref 0.
+let adaptive_trend = ref Adaptive.Flat
 
 let average values =
   if values = [] then
@@ -232,6 +233,7 @@ let adaptive_step now megabytes =
   if now < !warmup_until then begin
     (* During warm-up, only let the baseline go down. *)
     if megabytes_now < !baseline then baseline := megabytes_now;
+    adaptive_trend := Adaptive.Flat;
     None
   end else begin
     let values = List.map (fun (_, size) -> float_of_int size) !samples in
@@ -251,7 +253,24 @@ let adaptive_step now megabytes =
     in
 
     let trend = recent -. older in
+    let rising_windows =
+      let rec count_rises count = function
+        | (_, newer) :: ((_, older) :: _ as rest) ->
+          count_rises (if newer > older then count + 1 else count) rest
+        | _ -> count
+      in
+      count_rises 0 (List.filteri (fun position _ -> position < 4) !samples)
+    in
     let threshold = max (float_of_int !growth_mb) (!baseline *. 0.25) in
+    adaptive_trend :=
+      Adaptive.classify
+        ~baseline:(int_of_float !baseline)
+        ~current:megabytes
+        ~growth_mb:!growth_mb
+        ~trend_mb:!trend_mb
+        ~sample_count:count
+        ~window_change:(int_of_float trend)
+        ~rising_windows;
 
     (* Start a new hour window for the four-action limit. *)
     if now -. !window_start > 3600. then begin
@@ -261,7 +280,7 @@ let adaptive_step now megabytes =
 
     if
       megabytes_now > !baseline +. threshold
-      && trend > float_of_int !trend_mb
+      && !adaptive_trend = Adaptive.Rising
     then begin
       growth_since := Some (Option.value !growth_since ~default:now);
       let held_long_enough =
@@ -519,8 +538,9 @@ let () =
          else loop pid started crashes over
        | Some mb ->
          let now = Unix.gettimeofday () in
-         event "status" "%d" mb;
          let adaptive_action = if !adaptive then adaptive_step now mb else None in
+         let trend_name = if !adaptive then Adaptive.name !adaptive_trend else "flat" in
+         event "status" "ram=%d baseline=%d trend=%s" mb (int_of_float !baseline) trend_name;
          (match adaptive_action with
           | Some "restart" ->
             log "%d MB is leak-shaped growth: restarting %s" mb (image ());

@@ -21,7 +21,7 @@ cleanup() {
 trap cleanup EXIT
 
 wait_event() {
-  local file="$1" pattern="$2" secs="$3" deadline=$((SECONDS + $3))
+  local file="$1" pattern="$2" deadline=$((SECONDS + $3))
   while [ "$SECONDS" -lt "$deadline" ]; do
     [ -f "$file" ] && grep -Eq "$pattern" "$file" && return 0
     sleep 0.2
@@ -56,13 +56,18 @@ run_test() {
   local engine_pid=$!
 
   local action='AG\|trim\|.*leak-shaped growth'
-  [ "$(uname -s)" != "MINGW"* ] || true
-  case "$(uname -s)" in
-    Linux|Darwin) action='AG\|warn\|.*leak-shaped growth' ;;
-  esac
+  if [ "$restart" = "yes" ]; then
+    action='AG\|restart\|.*leak-shaped growth'
+  else
+    case "$(uname -s)" in
+      Linux|Darwin) action='AG\|warn\|.*leak-shaped growth' ;;
+    esac
+  fi
 
   if ! wait_event "$out" 'AG\|start\|attached' 10 ||
      ! wait_event "$out" 'AG\|baseline\|learned baseline' 10 ||
+     ! wait_event "$out" 'AG\|status\|ram=[0-9]+ baseline=[0-9]+ trend=(flat|rising|spike)' 10 ||
+     ! wait_event "$out" 'AG\|status\|.*trend=rising' 25 ||
      ! wait_event "$out" "$action" 25; then
     echo "FAIL: expected events were not emitted"
     failed=1

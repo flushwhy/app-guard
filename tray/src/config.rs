@@ -1,13 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 // ---------------------------------------------------------------------------
 // Saved settings
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WatchedApp {
     /// Exe name used to follow the process (and its children) after attach.
     pub name: String,
@@ -36,8 +36,10 @@ impl Default for WatchedApp {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Version of the saved settings format. Missing values mean version one.
+    pub schema_version: u32,
     /// Adaptive app list. No thresholds are needed.
     pub apps: Vec<WatchedApp>,
     /// Legacy manual mode fields, kept so older config files still load.
@@ -51,11 +53,17 @@ pub struct Config {
     pub respawn: u32,
     pub start_at_login: bool,
     pub engine: Option<String>,
+    /// Restart a failed engine a few times with a bounded delay. Off by default.
+    pub auto_restart_engine: bool,
+    /// Optional updater3000 command. It is only used when explicitly enabled.
+    pub updater3000_enabled: bool,
+    pub updater3000_command: Option<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
+            schema_version: 1,
             apps: Vec::new(),
             app: String::new(),
             args: Vec::new(),
@@ -67,6 +75,9 @@ impl Default for Config {
             respawn: 0,
             start_at_login: false,
             engine: None,
+            auto_restart_engine: false,
+            updater3000_enabled: false,
+            updater3000_command: None,
         }
     }
 }
@@ -88,20 +99,273 @@ pub fn path() -> PathBuf {
     base.join("app-guard").join("config.json")
 }
 
+pub struct ConfigLoad {
+    pub config: Config,
+    pub warnings: Vec<String>,
+}
+
+impl Config {
+    pub fn from_json(text: &str) -> ConfigLoad {
+        let mut warnings = Vec::new();
+        let mut value: serde_json::Value = match serde_json::from_str(text) {
+            Ok(value) => value,
+            Err(error) => {
+                warnings.push(format!(
+                    "Could not read settings: {error}. Safe defaults are in use."
+                ));
+                return ConfigLoad {
+                    config: Config::default(),
+                    warnings,
+                };
+            }
+        };
+
+        if let Some(object) = value.as_object_mut() {
+            let known_keys = [
+                "schema_version",
+                "apps",
+                "app",
+                "args",
+                "trim_mb",
+                "notify_mb",
+                "restart_mb",
+                "sustain",
+                "every",
+                "respawn",
+                "start_at_login",
+                "engine",
+                "auto_restart_engine",
+                "updater3000_enabled",
+                "updater3000_command",
+            ];
+            let unknown_keys: Vec<String> = object
+                .keys()
+                .filter(|key| !known_keys.contains(&key.as_str()))
+                .cloned()
+                .collect();
+            for key in unknown_keys {
+                object.remove(&key);
+                warnings.push(format!("Unknown setting '{key}' was ignored."));
+            }
+
+            if let Some(apps) = object
+                .get_mut("apps")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for (index, app) in apps.iter_mut().enumerate() {
+                    if let Some(app) = app.as_object_mut() {
+                        let known_app_keys = [
+                            "name",
+                            "pid",
+                            "command",
+                            "auto_restart",
+                            "baseline_mb",
+                            "enabled",
+                        ];
+                        let unknown_app_keys: Vec<String> = app
+                            .keys()
+                            .filter(|key| !known_app_keys.contains(&key.as_str()))
+                            .cloned()
+                            .collect();
+                        for key in unknown_app_keys {
+                            app.remove(&key);
+                            warnings.push(format!(
+                                "Unknown setting '{key}' in watched app {} was ignored.",
+                                index + 1
+                            ));
+                        }
+
+                        let invalid_baseline = app
+                            .get("baseline_mb")
+                            .and_then(serde_json::Value::as_i64)
+                            .is_some_and(|value| value < 0)
+                            || app
+                                .get("baseline_mb")
+                                .and_then(serde_json::Value::as_u64)
+                                .is_some_and(|value| value > 1_000_000);
+                        if invalid_baseline {
+                            app.insert("baseline_mb".into(), serde_json::Value::Null);
+                            warnings.push(format!(
+                                "The saved memory baseline for watched app {} is out of range. It was cleared.",
+                                index + 1
+                            ));
+                        }
+
+                        let invalid_pid = app
+                            .get("pid")
+                            .and_then(serde_json::Value::as_i64)
+                            .is_some_and(|value| value <= 0)
+                            || app
+                                .get("pid")
+                                .and_then(serde_json::Value::as_u64)
+                                .is_some_and(|value| value > u32::MAX as u64);
+                        if invalid_pid {
+                            app.insert("pid".into(), serde_json::Value::Null);
+                            warnings.push(format!(
+                                "The saved process id for watched app {} is invalid. It was cleared.",
+                                index + 1
+                            ));
+                        }
+                    }
+                }
+            }
+
+            for (key, default) in [
+                ("every", Config::default().every),
+                ("sustain", Config::default().sustain),
+                ("respawn", Config::default().respawn),
+                ("trim_mb", Config::default().trim_mb),
+                ("notify_mb", Config::default().notify_mb),
+                ("restart_mb", Config::default().restart_mb),
+            ] {
+                let invalid = object
+                    .get(key)
+                    .and_then(serde_json::Value::as_i64)
+                    .is_some_and(|number| number < 0)
+                    || object
+                        .get(key)
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some_and(|number| number > u32::MAX as u64);
+                if invalid {
+                    warnings.push(format!(
+                        "The {key} value is out of range. Its safe default is in use."
+                    ));
+                    object.insert(key.into(), serde_json::json!(default));
+                }
+            }
+        }
+
+        let mut config: Config = match serde_json::from_value(value) {
+            Ok(config) => config,
+            Err(error) => {
+                warnings.push(format!(
+                    "Could not read settings: {error}. Safe defaults are in use."
+                ));
+                return ConfigLoad {
+                    config: Config::default(),
+                    warnings,
+                };
+            }
+        };
+
+        if config.schema_version != 1 {
+            warnings.push(format!(
+                "Settings schema version {} is not supported. Version one defaults are in use.",
+                config.schema_version
+            ));
+            config.schema_version = 1;
+        }
+
+        if config.every == 0 || config.every > 3600 {
+            warnings.push(
+                "The polling interval must be between 1 and 3600 seconds. The default is in use."
+                    .into(),
+            );
+            config.every = Config::default().every;
+        }
+        if config.sustain == 0 || config.sustain > 86_400 {
+            warnings.push(
+                "The sustain time must be between 1 and 86400 seconds. The default is in use."
+                    .into(),
+            );
+            config.sustain = Config::default().sustain;
+        }
+        if config.respawn > 20 {
+            warnings
+                .push("The engine restart limit cannot exceed 20. The default is in use.".into());
+            config.respawn = Config::default().respawn;
+        }
+        for (name, value, default) in [
+            ("trim threshold", config.trim_mb, 0),
+            ("warning threshold", config.notify_mb, 3000),
+            ("restart threshold", config.restart_mb, 4000),
+        ] {
+            if value > 1_000_000 {
+                warnings.push(format!(
+                    "The {name} is too large. Its safe default is in use."
+                ));
+                match name {
+                    "trim threshold" => config.trim_mb = default,
+                    "warning threshold" => config.notify_mb = default,
+                    _ => config.restart_mb = default,
+                }
+            }
+        }
+
+        let mut valid_apps = Vec::new();
+        for mut app in config.apps.drain(..) {
+            if app.name.trim().is_empty() {
+                warnings.push("A watched app has an empty name and was skipped.".into());
+            } else {
+                if app.baseline_mb.is_some_and(|value| value > 1_000_000) {
+                    warnings.push(format!(
+                        "The saved memory baseline for {} is out of range. It was cleared.",
+                        app.name
+                    ));
+                    app.baseline_mb = None;
+                }
+                valid_apps.push(app);
+            }
+        }
+        config.apps = valid_apps;
+
+        if config.updater3000_enabled
+            && config
+                .updater3000_command
+                .as_deref()
+                .is_none_or(|command| command.trim().is_empty())
+        {
+            warnings.push(
+                "updater3000 is enabled but has no command. The updater hook is disabled.".into(),
+            );
+            config.updater3000_enabled = false;
+        }
+
+        ConfigLoad { config, warnings }
+    }
+}
+
 pub fn load() -> Config {
-    let text = match std::fs::read_to_string(path()) {
-        Ok(t) => t,
-        Err(_) => return Config::default(),
+    let file_path = path();
+    let text = match std::fs::read_to_string(&file_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Config::default(),
+        Err(error) => {
+            eprintln!(
+                "Could not read {}: {error}. Safe defaults are in use.",
+                file_path.display()
+            );
+            return Config::default();
+        }
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    let loaded = Config::from_json(&text);
+    for warning in loaded.warnings {
+        eprintln!("Settings warning: {warning}");
+    }
+    loaded.config
 }
 
 pub fn save(cfg: &Config) {
-    if let Some(parent) = path().parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let file_path = path();
+    if let Some(parent) = file_path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            eprintln!(
+                "Could not create settings folder {}: {error}",
+                parent.display()
+            );
+            return;
+        }
     }
-    if let Ok(text) = serde_json::to_string_pretty(cfg) {
-        let _ = std::fs::write(path(), text);
+    match serde_json::to_string_pretty(cfg) {
+        Ok(text) => {
+            if let Err(error) = std::fs::write(&file_path, text) {
+                eprintln!(
+                    "Could not save settings to {}: {error}",
+                    file_path.display()
+                );
+            }
+        }
+        Err(error) => eprintln!("Could not encode settings: {error}"),
     }
 }
 
@@ -156,7 +420,9 @@ pub fn list_processes() -> Vec<ProcessInfo> {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .creation_flags(0x0800_0000);
-        let Ok(out) = c.output() else { return Vec::new() };
+        let Ok(out) = c.output() else {
+            return Vec::new();
+        };
         let text = String::from_utf8_lossy(&out.stdout);
         let value: serde_json::Value = match serde_json::from_str(&text) {
             Ok(v) => v,
@@ -243,7 +509,9 @@ pub fn set_autostart(enabled: bool) {
         let mut c = std::process::Command::new("reg.exe");
         if enabled {
             let value = format!("\"{}\"", exe.display());
-            c.args(["add", key, "/v", "AppGuard", "/t", "REG_SZ", "/d", &value, "/f"]);
+            c.args([
+                "add", key, "/v", "AppGuard", "/t", "REG_SZ", "/d", &value, "/f",
+            ]);
         } else {
             c.args(["delete", key, "/v", "AppGuard", "/f"]);
         }
@@ -309,5 +577,67 @@ pub fn open_in_editor(p: &Path) {
 
     if let Err(e) = result {
         eprintln!("could not open {}: {e}", p.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_schema_version_uses_version_one() {
+        let loaded = Config::from_json(r#"{"apps":[],"every":5}"#);
+        assert_eq!(loaded.config.schema_version, 1);
+        assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn unknown_keys_are_reported_and_ignored() {
+        let loaded = Config::from_json(r#"{"every":9,"unknown_setting":true}"#);
+        assert!(!loaded.warnings.is_empty());
+        assert_eq!(loaded.config.every, 9);
+    }
+
+    #[test]
+    fn malformed_json_is_reported_without_panicking() {
+        let loaded = Config::from_json("{ this is not json");
+        assert!(!loaded.warnings.is_empty());
+        assert_eq!(loaded.config.schema_version, 1);
+    }
+
+    #[test]
+    fn unknown_watched_app_keys_are_reported_and_ignored() {
+        let loaded = Config::from_json(r#"{"apps":[{"name":"editor","unknown_app_option":true}]}"#);
+        assert_eq!(loaded.config.apps.len(), 1);
+        assert_eq!(loaded.config.apps[0].name, "editor");
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unknown_app_option")));
+    }
+
+    #[test]
+    fn invalid_saved_baseline_is_cleared_without_dropping_the_app() {
+        let loaded = Config::from_json(r#"{"apps":[{"name":"editor","baseline_mb":1000001}]}"#);
+        assert_eq!(loaded.config.apps.len(), 1);
+        assert_eq!(loaded.config.apps[0].baseline_mb, None);
+        assert!(!loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn updater_hook_needs_an_explicit_command() {
+        let loaded = Config::from_json(r#"{"updater3000_enabled":true}"#);
+        assert!(!loaded.config.updater3000_enabled);
+        assert!(!loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn invalid_values_are_replaced_with_safe_defaults() {
+        let loaded =
+            Config::from_json(r#"{"every":0,"sustain":-1,"notify_mb":-4,"apps":[{"name":"  "}]}"#);
+        assert!(loaded.warnings.len() >= 4);
+        assert_eq!(loaded.config.every, Config::default().every);
+        assert_eq!(loaded.config.sustain, Config::default().sustain);
+        assert!(loaded.config.apps.is_empty());
     }
 }

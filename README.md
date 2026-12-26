@@ -68,13 +68,19 @@ The system has two processes.
 
 The tray starts one engine subprocess per watched app.
 
-The engine writes events to stdout. Each line has this form:
+The engine writes events to stdout. Each line keeps this backwards-compatible form:
 
 ```text
 AG|KIND|MESSAGE
 ```
 
-Human-readable logs go to stderr. The tray hides them.
+Status events now carry a compact snapshot:
+
+```text
+AG|status|ram=420 baseline=300 trend=rising
+```
+
+The trend is `flat`, `rising`, or `spike`. The tray still accepts the older numeric status message. Human-readable logs go to stderr, where the tray can show engine errors instead of hiding them.
 
 Shutdown uses a sentinel stop file. This avoids platform-specific IPC. It also lets a test script drive the engine directly.
 
@@ -97,9 +103,9 @@ The engine samples resident memory on a timer.
 After a 180-second warm-up, it keeps a rolling baseline. It considers an action when either test passes:
 
 - current use is more than **150 MB** above baseline, or more than **25 %** of baseline, whichever is larger;
-- a linear trend over recent samples exceeds **50 MB**.
+- a linear trend over recent samples exceeds **50 MB** across at least four samples.
 
-Requiring persistence avoids reacting to short allocation bursts.
+A short high-memory burst is reported as a `spike`, not a leak warning or restart. A sustained upward trend is reported as `rising`; only that classification can trigger a warning or restart, and it must still persist for the configured sustain time.
 
 Two rate limits reduce false positives:
 
@@ -147,8 +153,10 @@ This prevents a watched app from being left alive without supervision. Attached 
 - Windows process identity survives launcher hand-off.
 - Restart reuses the saved command line.
 - Restart resets the memory counters.
-- Graceful and forced shutdown both clean up the stop file and the supervised app.
-- The config file is plain JSON and can be edited in place.
+- Unexpected engine exits are shown in the tray menu with a one-click restart action.
+- Optional engine recovery uses three bounded retries with increasing delays. It is off by default.
+- Graceful shutdown uses the stop-file sentinel. A configured updater handoff waits for every engine to exit before starting the updater.
+- The config file is plain JSON, validated on load, and can be edited in place.
 
 ### 4.3 Config file
 
@@ -156,6 +164,21 @@ The config file is stored at:
 
 - Windows: `%APPDATA%\app-guard\config.json`
 - Linux / macOS: `$XDG_CONFIG_HOME/app-guard/config.json`, or `~/.config/app-guard/config.json`
+
+Older config files without `schema_version` continue to load as version one. Unknown keys, malformed JSON, empty app names and invalid intervals produce plain-word warnings. Invalid settings use safe defaults where possible.
+
+Optional reliability and updater settings can be added at the top level:
+
+```json
+{
+  "schema_version": 1,
+  "auto_restart_engine": false,
+  "updater3000_enabled": false,
+  "updater3000_command": "/path/to/updater3000"
+}
+```
+
+Engine recovery is off by default. When enabled, a crashed engine is retried at most three times with a bounded delay. The tray menu always offers a manual **Restart engine** action after an unexpected exit.
 
 If the engine is not next to the tray binary, set:
 
@@ -177,7 +200,13 @@ The original manual flags still work:
 _build/default/bin/app_guard.exe --trim 2500 --notify 3000 --restart 4000 --for 30 -- Nzxt.exe
 ```
 
-Human-readable logs stay on stderr. The tray hides them.
+Human-readable logs stay on stderr. The tray forwards engine errors as notifications.
+
+### 4.4 Optional updater3000 handoff
+
+The updater hook is disabled unless both `updater3000_enabled` is `true` and `updater3000_command` names the updater executable. Choosing **Hand off to updater3000** asks every child engine to stop through its existing stop-file sentinel. The tray waits up to ten seconds for clean exits and starts the configured command only after all engines have stopped. If any engine does not stop cleanly, the handoff is cancelled.
+
+This is only a local handoff. It makes no network request and includes no hardcoded TUF root. After an updater3000 repository and trusted TUF root are configured, updater3000 can perform its normal metadata and artifact verification during the handoff.
 
 ---
 
@@ -217,25 +246,25 @@ Observed on Windows 11:
 == trim only ==
 AG|start|attached to ag-test-leaky.exe (pid 0)
 AG|baseline|learned baseline 10 MB
-AG|status|33
-AG|status|48
-AG|status|63
-AG|status|78
-AG|status|93
+AG|status|ram=33 baseline=10 trend=flat
+AG|status|ram=48 baseline=10 trend=flat
+AG|status|ram=63 baseline=10 trend=spike
+AG|status|ram=78 baseline=10 trend=rising
+AG|status|ram=93 baseline=10 trend=rising
 AG|trim|93 MB is leak-shaped growth: trimming ag-test-leaky.exe
 AG|stop|app-guard stopped
 
 == opt-in restart ==
 AG|start|attached to ag-test-leaky.exe (pid 0)
 AG|baseline|learned baseline 10 MB
-AG|status|33
-AG|status|48
-AG|status|63
-AG|status|78
-AG|status|93
+AG|status|ram=33 baseline=10 trend=flat
+AG|status|ram=48 baseline=10 trend=flat
+AG|status|ram=63 baseline=10 trend=spike
+AG|status|ram=78 baseline=10 trend=rising
+AG|status|ram=93 baseline=10 trend=rising
 AG|restart|93 MB is leak-shaped growth: restarting ag-test-leaky.exe
 AG|start|restarted ag-test-leaky.exe from its saved command
-AG|status|43
+AG|status|ram=43 baseline=10 trend=flat
 AG|baseline|learned baseline 10 MB
 AG|stop|app-guard stopped
 
@@ -286,13 +315,15 @@ powershell -NoProfile -File test/adaptive.ps1    # Windows
 ```
 
 ```sh
-bash test/adaptive.sh                            # Linux / macOS
+opam exec -- dune runtest                       # OCaml unit tests
+cargo test --manifest-path tray/Cargo.toml       # Rust unit tests
+bash test/adaptive.sh                            # Linux / macOS integration tests
 ./test.sh                                        # legacy engine self-check
 ```
 
-The legacy self-check covers fixed-threshold restart, crash respawn and shutdown cleanup.
+The unit tests cover trend classification, config validation, status parsing, bounded restart backoff and stop-file shutdown. The legacy self-check covers fixed-threshold restart, crash respawn and shutdown cleanup.
 
-CI is defined in `.github/workflows/build.yml`. It builds and packages all three platforms. It also runs the adaptive tests on each.
+CI is defined in `.github/workflows/build.yml` and `.github/workflows/release.yml`. Both run the Rust and OCaml unit tests. The build workflow gates pushes and pull requests; the release workflow gates version tags before publishing.
 
 ---
 
@@ -318,7 +349,8 @@ CI is defined in `.github/workflows/build.yml`. It builds and packages all three
 | `test/adaptive.ps1`, `test/adaptive.sh` | integration harnesses |
 | `test.sh` | legacy engine self-check |
 | `scripts/` | packaging scripts |
-| `.github/workflows/build.yml` | cross-platform build, test and release |
+| `bin/adaptive.ml`, `test/adaptive_unit.ml` | trend classifier and OCaml unit tests |
+| `.github/workflows/build.yml`, `.github/workflows/release.yml` | PR and release build/test gates |
 
 ---
 
@@ -329,8 +361,9 @@ CI is defined in `.github/workflows/build.yml`. It builds and packages all three
 3. Click the shield. If the icon is hidden, open the `^` overflow on Windows 11.
 4. Choose **Add a running app...** and pick a process.
 5. Each watched app has a submenu with:
-   - **Watching, N MB used**;
+   - current RAM, learned baseline and trend;
    - **Stop watching** / **Start watching**;
+   - **Restart engine** after an unexpected engine exit;
    - **Auto-restart (restarts before trim)**;
    - **Remove**.
 
@@ -343,7 +376,7 @@ Quitting the tray stops every watched app. This is part of the shutdown design.
 | Kind | Meaning |
 |---|---|
 | `start` | attached to, or restarted, the supervised app |
-| `status` | periodic resident set sample in MB |
+| `status` | RAM, learned baseline and `flat` / `rising` / `spike` trend snapshot |
 | `baseline` | learned baseline set or updated |
 | `warn` | growth detected, trim unavailable on this platform |
 | `trim` | `EmptyWorkingSet` applied |

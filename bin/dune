@@ -1,3 +1,9 @@
+(library
+ (name adaptive_core)
+ (wrapped false)
+ (modules adaptive))
+
 (executable
  (name app_guard)
- (libraries unix))
+ (modules app_guard)
+ (libraries unix adaptive_core))
